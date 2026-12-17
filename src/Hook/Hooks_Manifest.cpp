@@ -1,6 +1,7 @@
 #include "Hooks_Manifest.h"
 #include "HookMacros.h"
 #include "dllmain.h"
+#include "Hooks_SteamUI.h"
 #include "OSTPlatform/include/Thread.h"
 #include "Utils/SteamMetadata/ManifestCache.h"
 #include "OSTPlatform/include/Dialog.h"
@@ -135,9 +136,11 @@ namespace {
 
         if (!result) return result;
 
-        // Steam reports zero depots for an app during the window where its
-        // appinfo is being swapped in by a PICS refresh — the old depot set is
-        // dropped before the new one lands. Observed directly for app 3293260:
+        // Steam reports an unusable depot set for an app during the window where
+        // its appinfo is being swapped in by a PICS refresh — the old depot set is
+        // dropped before the new one lands. "Unusable" is either zero depots OR
+        // depot rows that are present but carry ManifestGid == 0 (the rows arrive
+        // before their manifest ids do). Observed directly for app 3293260:
         // nCount=1 (old gid) -> nCount=0 -> nCount=1 (new gid), ~9s apart. BST
         // widens that window because the fake license adds thousands of apps at
         // once, forcing a large PICS refresh right after login.
@@ -150,9 +153,11 @@ namespace {
         // having downloaded nothing, which is the instant-complete bug.
         //
         // Returning false makes that caller bail on its clean failure path and
-        // keep the app's previous depot config, so the next pass (once appinfo
-        // has landed) builds it properly. Scoped to apps a lua declares depots
-        // for; an app that genuinely has none is left alone.
+        // keep the app's previous depot config. We ALSO queue a re-eval
+        // (Hooks_SteamUI::QueueReeval) so Steam actively rebuilds the config once
+        // appinfo settles, instead of waiting for the user to retry the download.
+        // Scoped to apps a lua declares depots for; an app that genuinely has none
+        // is left alone.
         //
         // Only pDepotInfo is tested. pSharedDepotInfo holds depots belonging to
         // OTHER apps (sharedinstall / depotfromapp redirects — redistributables
@@ -161,13 +166,23 @@ namespace {
         // its own list was empty but one shared entry (depot 228989 of app
         // 228980) was present, so the guard missed and Steam stored the empty
         // config, finishing with "0 mounted depots".
-        if (AppId != 0 &&
-            (!pDepotInfo || pDepotInfo->m_Size == 0) &&
-            LuaConfig::HasDepot(AppId, false))
+        //
+        // A row with ManifestGid == 0 is as useless as no row: nothing to
+        // download, so committing it instant-completes the app just the same.
+        bool hasRealManifest = false;
+        if (pDepotInfo)
+            for (uint32 i = 0; i < pDepotInfo->m_Size; ++i)
+                if (pDepotInfo->m_Memory.m_pMemory[i].ManifestGid != 0) {
+                    hasRealManifest = true;
+                    break;
+                }
+
+        if (AppId != 0 && !hasRealManifest && LuaConfig::HasDepot(AppId, false))
         {
-            LOG_MANIFEST_WARN("BuildDepotDependency: app {} returned 0 depots "
-                "(appinfo mid-refresh) — failing the call so Steam keeps its "
-                "existing depot config instead of storing an empty one", AppId);
+            LOG_MANIFEST_WARN("BuildDepotDependency: app {} has 0 usable depots "
+                "(empty or all zero-gid, appinfo mid-refresh) — failing the call so "
+                "Steam keeps its existing config, and queueing a re-eval", AppId);
+            Hooks_SteamUI::QueueReeval(AppId);
             return false;
         }
 
